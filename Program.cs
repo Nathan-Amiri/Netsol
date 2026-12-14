@@ -200,6 +200,101 @@ static bool Overlaps(TrackedObject a, (double x, double y) posA, double? rotA, T
     return (dnx * dnx + dny * dny) < 1.0;
 }
 
+// ─── 3D OVERLAP MATH ────────────────────────────────────────────────────────
+// Used only when both objects are 3D (their messages carried a z). Shapes are
+// "box" (width, height, depth) and "ellipsoid" (a stretched sphere with the
+// same three sizes). Each object's rotation arrives as a Basis3: its own
+// local X, Y and Z axes written in world space. Box-box uses the separating
+// axis test over all 15 candidate axes, which is exact. The ellipsoid checks
+// are approximations in the same spirit as the 2D ellipse checks, and exact
+// for spheres.
+
+static bool SeparatedOnAxis(Vec3 axis, Vec3 centerOffset, double[] ea, Vec3[] axA, double[] eb, Vec3[] axB)
+{
+    // A box's "radius" along an axis is how far its extents reach in that
+    // direction. If the centers are farther apart than both radii combined,
+    // this axis separates the boxes.
+    double ra = ea[0] * Math.Abs(axA[0].Dot(axis)) + ea[1] * Math.Abs(axA[1].Dot(axis)) + ea[2] * Math.Abs(axA[2].Dot(axis));
+    double rb = eb[0] * Math.Abs(axB[0].Dot(axis)) + eb[1] * Math.Abs(axB[1].Dot(axis)) + eb[2] * Math.Abs(axB[2].Dot(axis));
+    return Math.Abs(centerOffset.Dot(axis)) > ra + rb;
+}
+
+static bool BoxesOverlapSAT3D(Vec3 posA, TrackedObject a, Basis3 basA, Vec3 posB, TrackedObject b, Basis3 basB)
+{
+    var ea = new[] { a.Width / 2.0, a.Height / 2.0, a.Depth / 2.0 };
+    var eb = new[] { b.Width / 2.0, b.Height / 2.0, b.Depth / 2.0 };
+    var axA = new[] { basA.X, basA.Y, basA.Z };
+    var axB = new[] { basB.X, basB.Y, basB.Z };
+    var offset = posB - posA;
+
+    // 6 face axes: each box's own three local axes.
+    for (int i = 0; i < 3; i++)
+    {
+        if (SeparatedOnAxis(axA[i], offset, ea, axA, eb, axB)) return false;
+        if (SeparatedOnAxis(axB[i], offset, ea, axA, eb, axB)) return false;
+    }
+    // 9 edge axes: one edge direction from each box, crossed.
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            var axis = axA[i].Cross(axB[j]);
+            if (axis.LengthSq < 1e-12) continue; // the two edges are parallel, so this axis adds nothing
+            if (SeparatedOnAxis(axis, offset, ea, axA, eb, axB)) return false;
+        }
+    }
+    return true; // none of the 15 axes separates them
+}
+
+static bool Overlaps3D(TrackedObject a, Vec3 posA, Basis3 basA, TrackedObject b, Vec3 posB, Basis3 basB)
+{
+    bool aIsBox = a.Shape == "box";
+    bool bIsBox = b.Shape == "box";
+
+    if (aIsBox && bIsBox) return BoxesOverlapSAT3D(posA, a, basA, posB, b, basB);
+
+    if (!aIsBox && !bIsBox)
+    {
+        // Ellipsoid-ellipsoid approximation, in A's local frame: the offset
+        // to B, measured along A's own axes, against the sum of both
+        // objects' radii on each axis.
+        double rx = (a.Width + b.Width) / 2.0;
+        double ry = (a.Height + b.Height) / 2.0;
+        double rz = (a.Depth + b.Depth) / 2.0;
+        if (rx <= 0 || ry <= 0 || rz <= 0) return false;
+        var off = posB - posA;
+        double nx = off.Dot(basA.X) / rx;
+        double ny = off.Dot(basA.Y) / ry;
+        double nz = off.Dot(basA.Z) / rz;
+        return (nx * nx + ny * ny + nz * nz) < 1.0;
+    }
+
+    // One box, one ellipsoid: find the point of the box closest to the
+    // ellipsoid's center (clamping in the box's own frame), then check
+    // whether that point lies inside the ellipsoid, measured along the
+    // ellipsoid's own axes.
+    var box = aIsBox ? a : b;
+    var boxPos = aIsBox ? posA : posB;
+    var boxBas = aIsBox ? basA : basB;
+    var ell = aIsBox ? b : a;
+    var ellPos = aIsBox ? posB : posA;
+    var ellBas = aIsBox ? basB : basA;
+
+    double erx = ell.Width / 2.0, ery = ell.Height / 2.0, erz = ell.Depth / 2.0;
+    if (erx <= 0 || ery <= 0 || erz <= 0) return false;
+
+    var rel = ellPos - boxPos;
+    double lx = Math.Clamp(rel.Dot(boxBas.X), -box.Width / 2.0, box.Width / 2.0);
+    double ly = Math.Clamp(rel.Dot(boxBas.Y), -box.Height / 2.0, box.Height / 2.0);
+    double lz = Math.Clamp(rel.Dot(boxBas.Z), -box.Depth / 2.0, box.Depth / 2.0);
+    var closest = boxPos + boxBas.X * lx + boxBas.Y * ly + boxBas.Z * lz;
+    var d = closest - ellPos;
+    double dnx = d.Dot(ellBas.X) / erx;
+    double dny = d.Dot(ellBas.Y) / ery;
+    double dnz = d.Dot(ellBas.Z) / erz;
+    return (dnx * dnx + dny * dny + dnz * dnz) < 1.0;
+}
+
 // ─── SWEPT OVERLAP (PREDICTED OBJECTS ONLY) ─────────────────────────────────
 // A discrete, single-instant check can tunnel: a fast projectile can be on
 // one side of a target at tick N and past it at tick N+1, with no tick ever
@@ -239,6 +334,27 @@ static bool OverlapsSwept(TrackedObject a, TrackedObject b, long lastTickMs, lon
         var rotA = a.IsPredicted ? a.RotationAt(sampleMs) : fixedRotA;
         var rotB = b.IsPredicted ? b.RotationAt(sampleMs) : fixedRotB;
         if (Overlaps(a, posA, rotA, b, posB, rotB)) return true;
+    }
+    return false;
+}
+
+// 3D version of OverlapsSwept: same sampling, same rule that only a
+// predicted object is resampled across the window.
+static bool OverlapsSwept3D(TrackedObject a, TrackedObject b, long lastTickMs, long now)
+{
+    var fixedPosA = a.IsPredicted ? default : a.PositionAt3(now);
+    var fixedPosB = b.IsPredicted ? default : b.PositionAt3(now);
+    var fixedBasA = a.IsPredicted ? default : a.BasisAt(now);
+    var fixedBasB = b.IsPredicted ? default : b.BasisAt(now);
+
+    for (int s = 0; s <= SWEEP_SAMPLES; s++)
+    {
+        long sampleMs = lastTickMs + (now - lastTickMs) * s / SWEEP_SAMPLES;
+        var posA = a.IsPredicted ? a.PositionAt3(sampleMs) : fixedPosA;
+        var posB = b.IsPredicted ? b.PositionAt3(sampleMs) : fixedPosB;
+        var basA = a.IsPredicted ? a.BasisAt(sampleMs) : fixedBasA;
+        var basB = b.IsPredicted ? b.BasisAt(sampleMs) : fixedBasB;
+        if (Overlaps3D(a, posA, basA, b, posB, basB)) return true;
     }
     return false;
 }
@@ -335,6 +451,40 @@ Task BroadcastAll(object message)
     return Task.CompletedTask;
 }
 
+// ─── 3D FIELDS IN INCOMING MESSAGES ─────────────────────────────────────────
+// A message is 3D when it carries a "z". 3D rotation travels as a quaternion
+// in "qx","qy","qz","qw" (in place of the 2D "rot" angle). 2D messages have
+// none of these, so the 2D handling never touches them.
+
+static Quat3? ReadQuat(JsonElement root)
+{
+    if (!root.TryGetProperty("qx", out var qx) || !root.TryGetProperty("qy", out var qy) ||
+        !root.TryGetProperty("qz", out var qz) || !root.TryGetProperty("qw", out var qw)) return null;
+    return new Quat3(qx.GetDouble(), qy.GetDouble(), qz.GetDouble(), qw.GetDouble());
+}
+
+static void ReadSynced3D(JsonElement root, TrackedObject obj)
+{
+    if (!root.TryGetProperty("z", out var zEl)) return;
+    obj.Is3D = true;
+    obj.Z = zEl.GetDouble();
+    obj.Vz = root.TryGetProperty("vz", out var vzEl) ? vzEl.GetDouble() : 0;
+    var q = ReadQuat(root);
+    if (q.HasValue) obj.Rot3 = q;
+    // Only the spawn message says whether this object keeps syncing its
+    // rotation; it's kept so a late joiner's replay can say the same.
+    if (root.TryGetProperty("syncRot", out var srEl)) obj.SyncRot3 = srEl.GetBoolean();
+}
+
+static void ReadPredicted3D(JsonElement root, TrackedObject obj)
+{
+    if (!root.TryGetProperty("z", out var zEl)) return;
+    obj.Is3D = true;
+    obj.StartZ = zEl.GetDouble();
+    obj.StartVz = root.TryGetProperty("vz", out var vzEl) ? vzEl.GetDouble() : 0;
+    obj.StartRot3 = ReadQuat(root);
+}
+
 // ─── MESSAGE HANDLING ───────────────────────────────────────────────────────
 // Everything the relay actively understands lives here. Any message type
 // not listed falls through to a plain broadcast — that's the generic
@@ -363,6 +513,7 @@ async Task HandleMessage(string senderId, string json)
                 obj.Vx = root.TryGetProperty("vx", out var vxEl) ? vxEl.GetDouble() : 0;
                 obj.Vy = root.TryGetProperty("vy", out var vyEl) ? vyEl.GetDouble() : 0;
                 if (root.TryGetProperty("rot", out var rotEl)) obj.Rotation = rotEl.GetDouble();
+                ReadSynced3D(root, obj);
                 await BroadcastExcept(senderId, RawPassthrough(senderId, root));
                 break;
             }
@@ -381,6 +532,8 @@ async Task HandleMessage(string senderId, string json)
                     Y = root.GetProperty("y").GetDouble(),
                 };
                 if (root.TryGetProperty("rot", out var rotEl2)) obj.Rotation = rotEl2.GetDouble();
+                if (root.TryGetProperty("syncRot", out var syncRotEl2)) obj.SyncRot2 = syncRotEl2.GetBoolean();
+                ReadSynced3D(root, obj);
                 objects[id] = obj;
                 await BroadcastExcept(senderId, RawPassthrough(senderId, root));
                 break;
@@ -424,6 +577,8 @@ async Task HandleMessage(string senderId, string json)
                     RelayReceivedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                     RotateWithVelocity = root.TryGetProperty("rotateWithVelocity", out var rwvEl) && rwvEl.GetBoolean(),
                 };
+                if (root.TryGetProperty("rot", out var rotEl3)) obj.StartRotation = rotEl3.GetDouble();
+                ReadPredicted3D(root, obj);
                 objects[id] = obj;
                 await BroadcastExcept(senderId, RawPassthrough(senderId, root));
                 break;
@@ -447,6 +602,7 @@ async Task HandleMessage(string senderId, string json)
                     obj.Shape = root.GetProperty("shape").GetString();
                     obj.Width = root.GetProperty("width").GetDouble();
                     obj.Height = root.GetProperty("height").GetDouble();
+                    obj.Depth = root.TryGetProperty("depth", out var depthEl) ? depthEl.GetDouble() : 0; // 3D shapes only
                     obj.Layer = root.TryGetProperty("layer", out var lEl) ? (lEl.GetString() ?? "") : "";
                     obj.TriggeredByLayers.Clear();
                     if (root.TryGetProperty("triggeredBy", out var tbEl) && tbEl.ValueKind == JsonValueKind.Array)
@@ -614,6 +770,13 @@ const int TICK_MS = 33; // ~30Hz
 static bool PairOverlaps(TrackedObject a, TrackedObject b, long? windowStartMs, long now)
 {
     bool useSwept = windowStartMs.HasValue && windowStartMs.Value < now && (a.IsPredicted || b.IsPredicted);
+    if (a.Is3D || b.Is3D)
+    {
+        if (!(a.Is3D && b.Is3D)) return false; // a 2D object and a 3D object are never tested against each other
+        return useSwept
+            ? OverlapsSwept3D(a, b, windowStartMs!.Value, now)
+            : Overlaps3D(a, a.PositionAt3(now), a.BasisAt(now), b, b.PositionAt3(now), b.BasisAt(now));
+    }
     return useSwept
         ? OverlapsSwept(a, b, windowStartMs!.Value, now)
         : Overlaps(a, a.PositionAt(now), a.RotationAt(now), b, b.PositionAt(now), b.RotationAt(now));
@@ -860,6 +1023,44 @@ app.Map("/", async context =>
     // needed.
     foreach (var obj in objects.Values)
     {
+        if (obj.Is3D)
+        {
+            // 3D objects get the same kind of replay, with z and the
+            // quaternion added. Gravity acts on y only, so z velocity never
+            // changes.
+            var replay = new Dictionary<string, object>
+            {
+                ["id"] = obj.Id, ["typeName"] = obj.TypeName, ["from"] = obj.OwnerId,
+            };
+            Quat3? replayRot;
+            if (obj.IsPredicted)
+            {
+                long nowMs3 = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var p = obj.PositionAt3(nowMs3);
+                double elapsed3 = (nowMs3 - obj.RelayReceivedAtMs) / 1000.0;
+                replay["type"] = "spawnPredicted";
+                replay["x"] = p.X; replay["y"] = p.Y; replay["z"] = p.Z;
+                replay["vx"] = obj.StartVx; replay["vy"] = obj.StartVy + obj.Gravity * elapsed3; replay["vz"] = obj.StartVz;
+                replay["gravity"] = obj.Gravity; replay["firedAt"] = nowMs3;
+                replay["rotateWithVelocity"] = obj.RotateWithVelocity;
+                replayRot = obj.StartRot3;
+            }
+            else
+            {
+                replay["type"] = "spawnSynced";
+                replay["x"] = obj.X; replay["y"] = obj.Y; replay["z"] = obj.Z;
+                replay["syncRot"] = obj.SyncRot3;
+                replayRot = obj.Rot3;
+            }
+            if (replayRot.HasValue)
+            {
+                replay["qx"] = replayRot.Value.X; replay["qy"] = replayRot.Value.Y;
+                replay["qz"] = replayRot.Value.Z; replay["qw"] = replayRot.Value.W;
+            }
+            await SendTo(playerId, replay);
+            continue;
+        }
+
         if (obj.IsPredicted)
         {
             // Send the object's TRUE current state, not its original
@@ -885,32 +1086,37 @@ app.Map("/", async context =>
             double currentVx = obj.StartVx;
             double currentVy = obj.StartVy + obj.Gravity * elapsedSec;
 
-            await SendTo(playerId, new
-            {
-                type = "spawnPredicted", id = obj.Id, typeName = obj.TypeName,
-                x = currentPos.x, y = currentPos.y, vx = currentVx, vy = currentVy,
-                gravity = obj.Gravity, firedAt = nowMs, from = obj.OwnerId,
-                rotateWithVelocity = obj.RotateWithVelocity
-            });
-        }
-        else
-        {
-            if (obj.Rotation.HasValue)
+            if (obj.StartRotation.HasValue)
             {
                 await SendTo(playerId, new
                 {
-                    type = "spawnSynced", id = obj.Id, typeName = obj.TypeName,
-                    rot = obj.Rotation.Value, x = obj.X, y = obj.Y, from = obj.OwnerId
+                    type = "spawnPredicted", id = obj.Id, typeName = obj.TypeName,
+                    x = currentPos.x, y = currentPos.y, rot = obj.StartRotation.Value, vx = currentVx, vy = currentVy,
+                    gravity = obj.Gravity, firedAt = nowMs, from = obj.OwnerId,
+                    rotateWithVelocity = obj.RotateWithVelocity
                 });
             }
             else
             {
                 await SendTo(playerId, new
                 {
-                    type = "spawnSynced", id = obj.Id, typeName = obj.TypeName,
-                    x = obj.X, y = obj.Y, from = obj.OwnerId
+                    type = "spawnPredicted", id = obj.Id, typeName = obj.TypeName,
+                    x = currentPos.x, y = currentPos.y, vx = currentVx, vy = currentVy,
+                    gravity = obj.Gravity, firedAt = nowMs, from = obj.OwnerId,
+                    rotateWithVelocity = obj.RotateWithVelocity
                 });
             }
+        }
+        else
+        {
+            var replay2D = new Dictionary<string, object>
+            {
+                ["type"] = "spawnSynced", ["id"] = obj.Id, ["typeName"] = obj.TypeName,
+                ["x"] = obj.X, ["y"] = obj.Y, ["from"] = obj.OwnerId,
+            };
+            if (obj.Rotation.HasValue) replay2D["rot"] = obj.Rotation.Value;
+            if (obj.SyncRot2.HasValue) replay2D["syncRot"] = obj.SyncRot2.Value;
+            await SendTo(playerId, replay2D);
         }
     }
 
@@ -960,7 +1166,8 @@ class TrackedObject
 
     // Synced fields — meaningful when IsPredicted is false
     public double X, Y, Vx, Vy;
-    public double? Rotation; // null if this object doesn't sync rotation at all
+    public double? Rotation; // the object's rotation: its spawn rotation until a sync updates it. null if none was ever sent
+    public bool? SyncRot2;   // from the spawn message: true if the owner keeps sending rotation. null if the message carried no flag
 
     // Predicted fields — meaningful when IsPredicted is true. Position is
     // never stored directly; it's computed fresh from these every time
@@ -972,6 +1179,7 @@ class TrackedObject
     public long FireTimeMs;
     public long RelayReceivedAtMs;
     public bool RotateWithVelocity; // predicted objects only — see RotationAt
+    public double? StartRotation; // predicted objects only — the shooter's spawn rotation, replayed to late joiners so every copy starts with the same orientation
 
     // Hitbox — Shape is null until RegisterHitbox has been called for this
     // object, meaning it's excluded from hit detection until opted in.
@@ -1010,5 +1218,96 @@ class TrackedObject
         double instantVy = StartVy + Gravity * t;
         if (instantVx == 0.0 && instantVy == 0.0) return null;
         return Math.Atan2(instantVy, instantVx) * (180.0 / Math.PI);
+    }
+
+    // ── 3D ──────────────────────────────────────────────────────────────
+    // Meaningful only when Is3D is true (the object's messages carried a z).
+    // 2D objects never read any of this.
+    public bool Is3D;
+    public double Z, Vz;            // synced objects
+    public Quat3? Rot3;             // synced objects — null until a rotation has arrived
+    public bool SyncRot3;           // synced objects — true if the owner keeps sending rotation after spawn
+    public double StartZ, StartVz;  // predicted objects (gravity acts on y only)
+    public Quat3? StartRot3;        // predicted objects — the spawn rotation
+    public double Depth;            // hitbox size along local Z, 3D shapes only
+
+    public Vec3 PositionAt3(long nowMs)
+    {
+        if (!IsPredicted) return new Vec3(X, Y, Z);
+        double t = (nowMs - RelayReceivedAtMs) / 1000.0;
+        return new Vec3(
+            StartX + StartVx * t,
+            StartY + StartVy * t + 0.5 * Gravity * t * t,
+            StartZ + StartVz * t);
+    }
+
+    // The object's local axes in world space at this moment. A predicted
+    // object with RotateWithVelocity faces along its instantaneous velocity
+    // (same rule the clients use); otherwise it holds its spawn rotation.
+    public Basis3 BasisAt(long nowMs)
+    {
+        if (!IsPredicted) return Rot3.HasValue ? Rot3.Value.ToBasis() : Basis3.Identity;
+        var start = StartRot3.HasValue ? StartRot3.Value.ToBasis() : Basis3.Identity;
+        if (!RotateWithVelocity) return start;
+        double t = (nowMs - RelayReceivedAtMs) / 1000.0;
+        var v = new Vec3(StartVx, StartVy + Gravity * t, StartVz);
+        if (v.LengthSq < 1e-12) return start;
+        return Basis3.LookAlong(v);
+    }
+}
+
+readonly struct Vec3
+{
+    public readonly double X, Y, Z;
+    public Vec3(double x, double y, double z) { X = x; Y = y; Z = z; }
+    public static Vec3 operator +(Vec3 a, Vec3 b) => new Vec3(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+    public static Vec3 operator -(Vec3 a, Vec3 b) => new Vec3(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+    public static Vec3 operator *(Vec3 a, double s) => new Vec3(a.X * s, a.Y * s, a.Z * s);
+    public double Dot(Vec3 o) => X * o.X + Y * o.Y + Z * o.Z;
+    public Vec3 Cross(Vec3 o) => new Vec3(Y * o.Z - Z * o.Y, Z * o.X - X * o.Z, X * o.Y - Y * o.X);
+    public double LengthSq => Dot(this);
+    public Vec3 Normalized()
+    {
+        double len = Math.Sqrt(LengthSq);
+        return len < 1e-12 ? this : new Vec3(X / len, Y / len, Z / len);
+    }
+}
+
+// An orientation written as three perpendicular unit vectors: the object's
+// own local X, Y and Z axes, expressed in world space.
+readonly struct Basis3
+{
+    public readonly Vec3 X, Y, Z;
+    public Basis3(Vec3 x, Vec3 y, Vec3 z) { X = x; Y = y; Z = z; }
+    public static readonly Basis3 Identity = new Basis3(new Vec3(1, 0, 0), new Vec3(0, 1, 0), new Vec3(0, 0, 1));
+
+    // Local Z points along `forward`, with local Y kept as close to world up
+    // as possible. Matches Unity's Quaternion.LookRotation(forward, Vector3.up)
+    // except when forward points straight up or down, where the choice of
+    // sideways direction is arbitrary.
+    public static Basis3 LookAlong(Vec3 forward)
+    {
+        var f = forward.Normalized();
+        var right = new Vec3(0, 1, 0).Cross(f);
+        if (right.LengthSq < 1e-12) right = new Vec3(1, 0, 0);
+        right = right.Normalized();
+        return new Basis3(right, f.Cross(right), f);
+    }
+}
+
+readonly struct Quat3
+{
+    public readonly double X, Y, Z, W;
+    public Quat3(double x, double y, double z, double w) { X = x; Y = y; Z = z; W = w; }
+
+    public Basis3 ToBasis()
+    {
+        double n = Math.Sqrt(X * X + Y * Y + Z * Z + W * W);
+        if (n < 1e-12) return Basis3.Identity;
+        double x = X / n, y = Y / n, z = Z / n, w = W / n;
+        return new Basis3(
+            new Vec3(1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)),
+            new Vec3(2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)),
+            new Vec3(2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)));
     }
 }
